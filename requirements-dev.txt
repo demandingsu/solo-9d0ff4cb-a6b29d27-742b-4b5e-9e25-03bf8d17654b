@@ -1,0 +1,3 @@
+# 运行测试与自测脚本所需的额外依赖（运行时依赖见 requirements.txt）
+pytest==9.2.0
+httpx==0.29.0

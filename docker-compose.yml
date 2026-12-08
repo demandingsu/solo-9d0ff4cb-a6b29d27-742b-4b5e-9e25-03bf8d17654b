@@ -1,0 +1,25 @@
+services:
+  glaze-kiln-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: glaze-kiln-api:1.0.0
+    container_name: glaze-kiln-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库文件放在挂载卷里，重建容器不丢记录
+      APP_DB: /data/kiln.db
+    volumes:
+      - kiln-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 8s
+      retries: 5
+
+volumes:
+  kiln-data:
+    name: glaze-kiln-data
