@@ -16,8 +16,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import db, service
 from .schemas import (
+    CorrectionPathRequest,
+    CorrectionRequest,
+    FeatureEnableRequest,
+    FeatureToggleRequest,
     InventoryRequest,
     NextScheduleRequest,
+    PlateCreateRequest,
     ReportRequest,
     ScheduleRequest,
 )
@@ -25,7 +30,19 @@ from .schemas import (
 API_TAGS = [
     {"name": "排窑", "description": "输入釉色余片与对照釉对，求最少窑次与各区名单"},
     {"name": "出窑实报", "description": "登记实际分区与完好情况；破片扣余量；同窑号幂等"},
-    {"name": "记录与状态", "description": "查询 SQLite 中保存的台账、计划、实报与汇总"},
+    {
+        "name": "实报更正",
+        "description": (
+            "出窑抄错釉号/片数后，凭窑号 + 版号 + 正确片单更正实报；"
+            "仅受理功能启用后首次入账的窑次，历版可查；"
+            "盘点后的釉量不随更正改动，其余按片数差调账；版号过期整笔退回"
+        ),
+    },
+    {
+        "name": "版号与功能",
+        "description": "版号登记/查询（含有效期校验）与实报更正功能开关",
+    },
+    {"name": "记录与状态", "description": "查询 SQLite 中保存的台账、计划、实报、版本与汇总"},
 ]
 
 
@@ -44,10 +61,13 @@ app = FastAPI(
         "**主流程**：\n"
         "1. `POST /api/schedule` 提交最多 6 种釉的余片数与釉对，得到最少窑次和各区名单；\n"
         "2. 出窑后 `POST /api/reports` 按窑号登记实际分区与完好情况（同窑号只入账一次，破片也扣余量）；\n"
-        "3. `POST /api/schedule/next` 以实报台账为准，排出剩余对照；余料排不齐时返回 `pairs_missing`。\n\n"
+        "3. `POST /api/schedule/next` 以实报台账为准，排出剩余对照；余料排不齐时返回 `pairs_missing`；\n"
+        "4. 出窑抄错釉号/片数时，先 `POST /api/plates` 登记/确认版号（有效期内），"
+        "再 `POST /api/reports/correct` 凭窑号、版号与正确片单更正；历版可用 "
+        "`GET /api/reports/{kiln_no}/versions` 查询。\n\n"
         "所有记录保存在 SQLite（容器内 /data/kiln.db，Docker 卷持久化）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     docs_url="/docs",
     redoc_url="/redoc",
     openapi_tags=API_TAGS,
@@ -58,6 +78,11 @@ app = FastAPI(
 @app.exception_handler(ValueError)
 async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(service.NotFoundError)
+async def not_found_handler(request: Request, exc: service.NotFoundError) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": str(exc)})
 
 
 @app.get("/health", tags=["记录与状态"], summary="健康检查")
@@ -102,6 +127,28 @@ def index() -> str:
   <li><code>POST /api/schedule/next</code>：以已存实报为准，自动剔除已完成对照、按扣减后的余量排剩余窑；排不齐的釉对列入 <code>pairs_missing</code>。</li>
 </ol>
 <p class="muted">规则：每窑两区、每区 ≤ 3 片、同釉每窑 ≤ 1 片；同窑同区且两片都完好才完成对照。所有实况与计划均持久化到 SQLite。</p>
+</div>
+<div class="card">
+<strong>出窑抄错了？实报更正（第二期）</strong>
+<ol>
+  <li>先登记/确认版号（带有效期）：<code>POST /api/plates</code>；可用 <code>GET /api/features</code> 查看更正功能开关与启用时刻（新库默认启用）。</li>
+  <li>凭 <b>窑号 + 查到的版号 + 正确片单</b> 调用 <code>POST /api/reports/correct</code>；版号过期或窑次早于功能启用时刻会整笔退回（400，实报与余量都不动）。</li>
+  <li>每种釉单独按更正前后片数差调账；若该釉在窑次首次入账后已通过 <code>POST /api/glazes</code> 登记盘点实点数，则更正不动它的余量。</li>
+  <li>历版实报：<code>GET /api/reports/K1/versions</code> 与 <code>GET /api/reports/K1/versions/2</code>；后续 <code>/api/schedule/next</code> 按各窑当前实报认定，别窑仍合格的釉对继续算完成。</li>
+</ol>
+<pre>curl -s localhost:8000/api/plates -H 'Content-Type: application/json' -d '{
+  "plate_no":"PB-2026-001","title":"秋釉版一","expires_at":"2099-12-31T23:59:59+00:00",
+  "glaze_codes":["G1","G2","G3"]}'
+
+curl -s localhost:8000/api/reports/correct -H 'Content-Type: application/json' -d '{
+  "kiln_no":"K1","plate_no":"PB-2026-001",
+  "note":"出窑抄错 G2 片数，按正确片单更正",
+  "pieces":[
+    {"glaze_code":"G1","zone":"A","intact":true},
+    {"glaze_code":"G2","zone":"A","intact":true},
+    {"glaze_code":"G3","zone":"A","intact":true}
+  ]}'</pre>
+<p class="muted">更正响应中的 <code>correction.adjustments</code> 逐釉给出旧/新片数、调账 delta、盘点锁定原因；旧版原文与片单永久留存。</p>
 </div>
 <div class="card">
 <strong>快速体验（/docs 中可直接 Try it out）</strong>
@@ -190,13 +237,182 @@ def list_reports() -> dict[str, Any]:
 @app.get(
     "/api/reports/{kiln_no}",
     tags=["出窑实报"],
-    summary="按窑号查询一次实报与入账结果",
+    summary="按窑号查询一次实报与入账结果（当前版）",
 )
 def get_report(kiln_no: str) -> dict[str, Any]:
     view = service.get_report(kiln_no)
     if view is None:
         raise HTTPException(status_code=404, detail=f"未找到窑号 {kiln_no} 的实报记录")
     return view
+
+
+@app.post(
+    "/api/reports/correct",
+    tags=["实报更正"],
+    summary="凭窑号、版号与正确片单更正实报（主入口）",
+    response_description=(
+        "更新后的当前实报视图 + correction 调账明细；"
+        "版号过期/窑次早于功能启用/功能未开时返回 400 且整笔不生效"
+    ),
+)
+async def correct_report(request: Request, payload: CorrectionRequest) -> dict[str, Any]:
+    # 与 /api/reports 一样取回原文照存到该更正版本快照。
+    raw = (await request.body()).decode("utf-8")
+    return service.correct_report(raw, payload)
+
+
+@app.post(
+    "/api/corrections",
+    tags=["实报更正"],
+    summary="更正实报（/api/reports/correct 的同义别名）",
+    include_in_schema=True,
+)
+async def create_correction_alias(request: Request, payload: CorrectionRequest) -> dict[str, Any]:
+    raw = (await request.body()).decode("utf-8")
+    return service.correct_report(raw, payload)
+
+
+@app.get(
+    "/api/corrections",
+    tags=["实报更正"],
+    summary="列出全部更正记录（跨窑的 correction 版本摘要，历版可查）",
+)
+def list_all_corrections() -> dict[str, Any]:
+    return service.list_corrections(None)
+
+
+@app.post(
+    "/api/reports/{kiln_no}/correct",
+    tags=["实报更正"],
+    summary="按路径窑号更正实报（窑号在 URL，请求体给版号与正确片单）",
+)
+async def correct_report_by_path(
+    kiln_no: str, request: Request, payload: CorrectionPathRequest
+) -> dict[str, Any]:
+    raw = (await request.body()).decode("utf-8")
+    return service.correct_report_path(raw, kiln_no, payload)
+
+
+@app.get(
+    "/api/reports/{kiln_no}/versions",
+    tags=["实报更正"],
+    summary="查询某窑历版实报（首版入账 + 每次更正的版本摘要）",
+)
+def list_report_versions(kiln_no: str) -> dict[str, Any]:
+    result = service.list_report_versions(kiln_no)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"未找到窑号 {kiln_no} 的实报记录")
+    return result
+
+
+@app.get(
+    "/api/reports/{kiln_no}/revisions",
+    tags=["实报更正"],
+    summary="查询某窑历版实报（/versions 的同义别名）",
+)
+def list_report_revisions_alias(kiln_no: str) -> dict[str, Any]:
+    result = service.list_report_versions(kiln_no)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"未找到窑号 {kiln_no} 的实报记录")
+    return result
+
+
+@app.get(
+    "/api/reports/{kiln_no}/versions/{version_no}",
+    tags=["实报更正"],
+    summary="查询某窑指定版本的完整实报片单与调账明细",
+)
+def get_report_version(kiln_no: str, version_no: int) -> dict[str, Any]:
+    view = service.get_report_version(kiln_no, version_no)
+    if view is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"未找到窑号 {kiln_no} 的第 {version_no} 版实报",
+        )
+    return view
+
+
+@app.get(
+    "/api/reports/{kiln_no}/corrections",
+    tags=["实报更正"],
+    summary="列出某窑的全部更正记录（仅 correction 版摘要）",
+)
+def list_kiln_corrections(kiln_no: str) -> dict[str, Any]:
+    result = service.list_corrections(kiln_no)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"未找到窑号 {kiln_no} 的实报记录")
+    return result
+
+
+@app.post(
+    "/api/reports/{kiln_no}/corrections",
+    tags=["实报更正"],
+    summary="按路径窑号提交更正（/api/reports/{kiln_no}/correct 的复数别名）",
+)
+async def create_kiln_correction(
+    kiln_no: str, request: Request, payload: CorrectionPathRequest
+) -> dict[str, Any]:
+    raw = (await request.body()).decode("utf-8")
+    return service.correct_report_path(raw, kiln_no, payload)
+
+
+# ---------------------------------------------------------------------------
+# 版号登记 / 功能开关
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/plates",
+    tags=["版号与功能"],
+    summary="登记版号（釉版/色版）及其有效期",
+)
+def create_plate(req: PlateCreateRequest) -> dict[str, Any]:
+    return service.register_plate(req)
+
+
+@app.get("/api/plates", tags=["版号与功能"], summary="列出全部版号（含 active/expired 状态）")
+def list_plates() -> dict[str, Any]:
+    return service.list_plates()
+
+
+@app.get("/api/plates/{plate_no}", tags=["版号与功能"], summary="按版号查询有效期状态")
+def get_plate(plate_no: str) -> dict[str, Any]:
+    plate = service.get_plate(plate_no)
+    if plate is None:
+        raise HTTPException(status_code=404, detail=f"未找到版号 {plate_no}")
+    return {"plate": plate}
+
+
+@app.get("/api/features", tags=["版号与功能"], summary="查询功能开关与启用时刻")
+def get_features() -> dict[str, Any]:
+    return service.get_features()
+
+
+@app.post(
+    "/api/features/correction/enable",
+    tags=["版号与功能"],
+    summary="启用实报更正功能（可带 enabled_at 回填启用时刻，测试/运维用）",
+)
+def enable_correction(payload: FeatureEnableRequest | None = None) -> dict[str, Any]:
+    return service.enable_correction(payload)
+
+
+@app.post(
+    "/api/features/correction/disable",
+    tags=["版号与功能"],
+    summary="停用实报更正功能（停用后更正请求返回 400）",
+)
+def disable_correction() -> dict[str, Any]:
+    return service.disable_correction()
+
+
+@app.post(
+    "/api/features/enable",
+    tags=["版号与功能"],
+    summary="通用功能开关别名路由：body {\"feature\":\"correction\",\"enabled\":true}",
+)
+def toggle_feature(req: FeatureToggleRequest) -> dict[str, Any]:
+    return service.toggle_feature(req)
 
 
 # ---------------------------------------------------------------------------

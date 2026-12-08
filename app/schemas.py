@@ -10,9 +10,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 
 def coerce_pair(value: Any) -> list[str]:
@@ -198,3 +199,125 @@ class ReportRequest(BaseModel):
     pieces: list[ReportPieceIn] = Field(
         min_length=1, max_length=24, description="实际片子名单与完好情况"
     )
+
+
+# ---------------------------------------------------------------------------
+# 实报更正（第二期）：凭窑号 + 版号 + 正确片单更正已入账实报
+# ---------------------------------------------------------------------------
+
+# 版号字段的宽容别名：plate_no 为主，兼容 plate_code / version_no / ban_no 等写法。
+PLATE_NO_ALIASES = AliasChoices(
+    "plate_no", "plate_code", "version_no", "ban_no", "banhao", "ban_hao"
+)
+CORRECTION_PIECES_ALIASES = AliasChoices(
+    "pieces", "piece_list", "correct_pieces", "pieces_correct", "correct_list"
+)
+
+
+class CorrectionRequest(BaseModel):
+    """更正实报请求（集合路由 ``POST /api/reports/correct``、``POST /api/corrections``）。"""
+
+    kiln_no: str = Field(min_length=1, max_length=64, description="要更正的窑号（须已首次入账）")
+    plate_no: str = Field(
+        min_length=1,
+        max_length=64,
+        validation_alias=PLATE_NO_ALIASES,
+        description="查到的版号；须已登记且在有效期内，过期则整笔退回",
+    )
+    note: Optional[str] = Field(default=None, max_length=500, description="更正说明（可选）")
+    pieces: list[ReportPieceIn] = Field(
+        min_length=1,
+        max_length=24,
+        validation_alias=CORRECTION_PIECES_ALIASES,
+        description="更正后的完整正确片单（整体替换当前版）",
+    )
+
+    @field_validator("kiln_no")
+    @classmethod
+    def _strip_kiln(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("kiln_no 不能为空")
+        return value
+
+    @field_validator("plate_no")
+    @classmethod
+    def _strip_plate(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("plate_no（版号）不能为空")
+        return value
+
+
+class CorrectionPathRequest(BaseModel):
+    """路径路由 ``POST /api/reports/{kiln_no}/correct`` 的请求体（窑号在路径中）。"""
+
+    plate_no: str = Field(
+        min_length=1, max_length=64, validation_alias=PLATE_NO_ALIASES,
+        description="查到的版号；须已登记且在有效期内",
+    )
+    note: Optional[str] = Field(default=None, max_length=500)
+    pieces: list[ReportPieceIn] = Field(
+        min_length=1, max_length=24, validation_alias=CORRECTION_PIECES_ALIASES,
+        description="更正后的完整正确片单",
+    )
+
+    @field_validator("plate_no")
+    @classmethod
+    def _strip_plate(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("plate_no（版号）不能为空")
+        return value
+
+
+class PlateCreateRequest(BaseModel):
+    """登记一个版号（釉版/色版）及其有效期。"""
+
+    plate_no: str = Field(min_length=1, max_length=64, description="版号，如 PB-2026-001")
+    title: Optional[str] = Field(default=None, max_length=128, description="版名称（可选）")
+    glaze_codes: list[str] = Field(
+        default_factory=list, max_length=12, description="该版涉及的釉色编码（可选）"
+    )
+    valid_from: Optional[datetime] = Field(
+        default=None, description="生效时间 ISO-8601（可选，缺省立即生效）"
+    )
+    expires_at: Optional[datetime] = Field(
+        default=None, description="过期时间 ISO-8601（可选，缺省长期有效；过期版号不能用于更正）"
+    )
+    note: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("plate_no")
+    @classmethod
+    def _strip_plate_no(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("plate_no 不能为空")
+        return value
+
+    @field_validator("glaze_codes", mode="before")
+    @classmethod
+    def _normalize_glaze_codes(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [p.strip() for p in value.replace("，", ",").split(",") if p.strip()]
+        if not isinstance(value, list):
+            raise ValueError("glaze_codes 必须是釉色编码列表")
+        return [str(c).strip() for c in value if str(c).strip()]
+
+
+class FeatureEnableRequest(BaseModel):
+    """启用更正功能；``enabled_at`` 仅运维/测试需要（回填启用时刻），缺省取当前时间。"""
+
+    enabled_at: Optional[datetime] = Field(
+        default=None, description="功能启用时刻（ISO-8601，可选；默认当前 UTC 时间）"
+    )
+
+
+class FeatureToggleRequest(BaseModel):
+    """通用功能开关请求体（别名路由用）。"""
+
+    feature: str = Field(default="correction", max_length=32)
+    enabled: bool = Field(default=True)
+    enabled_at: Optional[datetime] = None

@@ -156,6 +156,146 @@ def main() -> int:
               }).status_code == 422)
         check("未知窑号查询 404", client.get("/api/reports/nope").status_code == 404)
 
+        # 8. 实报更正：功能开关 / 版号 / 调账 / 历版 / 过期退回 / 盘点锁定
+        feat = client.get("/api/features").json()["features"]["correction"]
+        check("更正功能默认启用且记录启用时刻",
+              feat["enabled"] is True and bool(feat["enabled_at"]), str(feat))
+
+        r = client.post("/api/plates", json={
+            "plate_no": "PB-SELF-OK", "title": "自测有效版",
+            "valid_from": "2020-01-01T00:00:00+00:00",
+            "expires_at": "2099-12-31T23:59:59+00:00",
+            "glaze_codes": ["C1", "C2"],
+        })
+        check("登记有效版号 200 / status=active",
+              r.status_code == 200 and r.json()["plate"]["status"] == "active", r.text[:200])
+        r = client.post("/api/plates", json={
+            "plate_no": "PB-SELF-OLD", "expires_at": "2020-01-01T00:00:00+00:00",
+        })
+        check("登记过期版号并识别 status=expired",
+              r.status_code == 200 and r.json()["plate"]["status"] == "expired")
+        check("查询未知版号 404", client.get("/api/plates/NOPE").status_code == 404)
+
+        # C1/C2 各 5 片一对 -> 一个新窑
+        r = client.post("/api/schedule", json={
+            "glazes": [
+                {"code": "C1", "name": "瓷一", "remaining": 5},
+                {"code": "C2", "name": "瓷二", "remaining": 5},
+            ],
+            "pairs": [["C1", "C2"]],
+        })
+        cs = r.json()
+        ckiln = cs["kilns"][0]["kiln_no"] if r.status_code == 200 and cs.get("kilns") else None
+        check("更正场景排窑成功（1 窑）", r.status_code == 200 and cs["kiln_count"] == 1 and bool(ckiln),
+              f"kiln={ckiln}")
+
+        r = client.post("/api/reports", json={
+            "kiln_no": ckiln,
+            "pieces": [
+                {"glaze_code": "C1", "zone": "A", "intact": True},
+                {"glaze_code": "C2", "zone": "A", "intact": True},
+            ],
+        })
+        check("更正前首版实报入账", r.status_code == 200 and r.json()["current_version"] == 1)
+        cglazes = {g["code"]: g["remaining"]
+                   for g in client.get("/api/glazes").json()["glazes"] if g["code"] in ("C1", "C2")}
+        check("首版扣减后 C1/C2 各 4", cglazes == {"C1": 4, "C2": 4}, str(cglazes))
+
+        # 凭有效版号更正：C1 片数 1->2（一好一破），C2 仍 1
+        r = client.post("/api/reports/correct", json={
+            "kiln_no": ckiln, "plate_no": "PB-SELF-OK", "note": "C1 片数抄错",
+            "pieces": [
+                {"glaze_code": "C1", "zone": "A", "slot": 1, "intact": True},
+                {"glaze_code": "C1", "zone": "A", "slot": 2, "intact": False},
+                {"glaze_code": "C2", "zone": "A", "slot": 1, "intact": True},
+            ],
+        })
+        corr = r.json() if r.status_code == 200 else {}
+        show("POST /api/reports/correct（C1 1->2）", corr)
+        cadj = {a["glaze_code"]: a for a in corr.get("correction", {}).get("adjustments", [])}
+        check("更正 200 且版本号=2", r.status_code == 200 and corr.get("correction", {}).get("version_no") == 2,
+              r.text[:300])
+        check("C1 按片数差调账 -1（4->3，破片计入）",
+              cadj.get("C1", {}).get("balance_delta") == -1
+              and cadj["C1"].get("balance_after") == 3, str(cadj.get("C1")))
+        check("C2 片数未变不调账（仍 4）",
+              cadj.get("C2", {}).get("adjusted") is False and cadj["C2"].get("balance_after") == 4)
+        cglazes = {g["code"]: g["remaining"]
+                   for g in client.get("/api/glazes").json()["glazes"] if g["code"] in ("C1", "C2")}
+        check("更正后台账 C1=3 / C2=4（每釉单独算）", cglazes == {"C1": 3, "C2": 4}, str(cglazes))
+        cur = client.get(f"/api/reports/{ckiln}").json()
+        check("当前实报替换为正确片单（3 片含 1 破，version=2）",
+              cur["piece_count"] == 3 and cur["broken_count"] == 1 and cur["current_version"] == 2)
+        vers = client.get(f"/api/reports/{ckiln}/versions").json()
+        check("历版可查：v1 初版 + v2 更正",
+              [v["version_no"] for v in vers["versions"]] == [1, 2]
+              and vers["versions"][0]["kind"] == "initial"
+              and vers["versions"][1]["plate_no"] == "PB-SELF-OK", str(vers))
+        v1 = client.get(f"/api/reports/{ckiln}/versions/1").json()
+        check("v1 保留抄错时原始片单（C1/C2 各 1）",
+              sorted(p["glaze_code"] for p in v1["pieces"]) == ["C1", "C2"])
+
+        # 过期版号更正 -> 400 整笔退回（当前仍是 v2，余量不变）
+        r = client.post("/api/reports/correct", json={
+            "kiln_no": ckiln, "plate_no": "PB-SELF-OLD",
+            "pieces": [{"glaze_code": "C1", "zone": "A", "intact": True}],
+        })
+        check("过期版号更正返回 400 且提示整笔退回",
+              r.status_code == 400 and "过期" in r.json().get("detail", "")
+              and "整笔退回" in r.json().get("detail", ""), r.text[:200])
+        cur = client.get(f"/api/reports/{ckiln}").json()
+        cglazes = {g["code"]: g["remaining"]
+                   for g in client.get("/api/glazes").json()["glazes"] if g["code"] in ("C1", "C2")}
+        check("过期退回后实报仍 v2 / 余量 C1=3 C2=4",
+              cur["current_version"] == 2 and cglazes == {"C1": 3, "C2": 4},
+              f"v={cur['current_version']} glazes={cglazes}")
+
+        # 盘点锁定：D1 首入账后经 /api/glazes 盘点 -> 更正不动 D1 余量；D2 照常调账
+        r = client.post("/api/schedule", json={
+            "glazes": [{"code": "D1", "name": "瓷丁一", "remaining": 5},
+                       {"code": "D2", "name": "瓷丁二", "remaining": 5}],
+            "pairs": [["D1", "D2"]],
+        })
+        dkiln = r.json()["kilns"][0]["kiln_no"]
+        client.post("/api/reports", json={"kiln_no": dkiln, "pieces": [
+            {"glaze_code": "D1", "zone": "A", "intact": True},
+            {"glaze_code": "D2", "zone": "A", "intact": True},
+        ]})
+        r = client.post("/api/glazes", json={"glazes": [
+            {"code": "D1", "name": "瓷丁一", "remaining": 2}]})
+        check("盘点实点数登记成功（D1 4->2）",
+              r.status_code == 200 and r.json()["inventory_counts"][0]["counted_remaining"] == 2)
+        r = client.post("/api/reports/correct", json={
+            "kiln_no": dkiln, "plate_no": "PB-SELF-OK",
+            "pieces": [
+                {"glaze_code": "D1", "zone": "A", "intact": True},
+                {"glaze_code": "D1", "zone": "A", "intact": False},
+                {"glaze_code": "D2", "zone": "A", "intact": True},
+                {"glaze_code": "D2", "zone": "B", "intact": True},
+            ],
+        })
+        dcorr = r.json() if r.status_code == 200 else {}
+        dadj = {a["glaze_code"]: a for a in dcorr.get("correction", {}).get("adjustments", [])}
+        check("盘点过的 D1 更正不动余量（锁定 2）",
+              r.status_code == 200 and dadj.get("D1", {}).get("adjusted") is False
+              and dadj["D1"].get("balance_after") == 2
+              and bool(dadj["D1"].get("locked_by_inventory_count")), str(dadj.get("D1")))
+        check("未盘点的 D2 按片数差调账（4->3）",
+              dadj.get("D2", {}).get("adjusted") is True and dadj["D2"].get("balance_after") == 3,
+              str(dadj.get("D2")))
+        dglazes = {g["code"]: g["remaining"]
+                   for g in client.get("/api/glazes").json()["glazes"] if g["code"] in ("D1", "D2")}
+        check("锁定规则终态 D1=2 / D2=3", dglazes == {"D1": 2, "D2": 3}, str(dglazes))
+
+        # 停用更正功能后更正被拒
+        client.post("/api/features/correction/disable")
+        r = client.post("/api/reports/correct", json={
+            "kiln_no": ckiln, "plate_no": "PB-SELF-OK",
+            "pieces": [{"glaze_code": "C1", "zone": "A", "intact": True}],
+        })
+        check("功能停用后更正 400", r.status_code == 400 and "尚未启用" in r.json().get("detail", ""))
+        client.post("/api/features/correction/enable", json={})
+
     failed = [c for c in CHECKS if not c[1]]
     print(f"\n自测结果：{len(CHECKS) - len(failed)}/{len(CHECKS)} 项通过")
     if failed:
